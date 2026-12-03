@@ -42,7 +42,7 @@ void sync_if_needed(void* stream, const sycl::event& event, const char* what) {
 // writes its chunk of the mix.  One work-group a (token, query) with 2S reductions in turn took up to 183K clock ticks
 // a call on the B70 (11-18, 8 blocks, one token) for 166 KB of reads.
 namespace {
-constexpr int kResCh = 512, kResQ = 3;
+constexpr int kResCh = 512, kResQ = 4;
 std::mutex res_mu;
 std::vector<std::pair<sycl::queue*, std::pair<float*, size_t>>> res_bufs;
 float* res_scratch(sycl::queue& q, size_t n) {   // kept for the graphs that use it, as att_scratch
@@ -755,6 +755,47 @@ void inkling2_softcap(float* x, int64_t rows, int64_t cols, int64_t ld, float ca
         *p = cap * sycl::tanh(*p * ic);
     });
     sync_if_needed(stream, event, "inkling2_softcap");
+}
+
+void inkling2_loop_cat_rms(const float* cur, const float* msg, float* out, int64_t n_embd, int n_tokens, float eps,
+                           void* stream) {
+    if (n_tokens <= 0 || n_embd <= 0) return;
+    const int64_t N = n_embd;
+    const auto event = queue_for(stream).submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG), [=](sycl::nd_item<1> it) {
+            const int t = (int) it.get_group(0), lid = (int) it.get_local_id(0);
+            const float* ct = cur + (int64_t) t * N;
+            const float* mt = msg + (int64_t) t * N;
+            float sc = 0.0f, sm = 0.0f;
+            for (int64_t i = lid; i < N; i += WG) {
+                const float cv = ct[i], mv = mt[i];
+                sc += cv * cv;
+                sm += mv * mv;
+            }
+            sc = sycl::reduce_over_group(it.get_group(), sc, sycl::plus<float>());
+            sm = sycl::reduce_over_group(it.get_group(), sm, sycl::plus<float>());
+            const float ic = sycl::rsqrt(sc / (float) N + eps);
+            const float im = sycl::rsqrt(sm / (float) N + eps);
+            float* dst = out + (int64_t) t * (2 * N);
+            for (int64_t i = lid; i < N; i += WG) {
+                dst[i] = ct[i] * ic;
+                dst[N + i] = mt[i] * im;
+            }
+        });
+    });
+    sync_if_needed(stream, event, "inkling2_loop_cat_rms");
+}
+
+void inkling2_loop_blend(const float* cur, const float* msg, const float* fg, const float* gn, float* out,
+                         int64_t n_embd, int n_tokens, void* stream) {
+    if (n_tokens <= 0 || n_embd <= 0) return;
+    const int64_t tot = (int64_t) n_tokens * n_embd;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) tot), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        const float c = cur[i], m = msg[i];
+        out[i] = c - sycl::tanh(fg[i]) * c + sycl::tanh(gn[i]) * m;
+    });
+    sync_if_needed(stream, event, "inkling2_loop_blend");
 }
 
 }  // namespace strata::kernels

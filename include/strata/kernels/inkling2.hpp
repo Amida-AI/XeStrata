@@ -83,6 +83,12 @@ void inkling2_attention_gated(const float* q, const float* r, const float* sinks
 
 /// x = cap tanh(x / cap) over `cols` of each of `rows` rows `ld` apart.
 void inkling2_softcap(float* x, int64_t rows, int64_t cols, int64_t ld, float cap, void* stream);
+/// inkling2_loop: out[t] = [rms_unit(cur[t]) | rms_unit(msg[t])], out [T][2 * n_embd].
+void inkling2_loop_cat_rms(const float* cur, const float* msg, float* out, int64_t n_embd, int n_tokens, float eps,
+                           void* stream);
+/// inkling2_loop: out[i] = cur[i] - tanh(fg[i]) * cur[i] + tanh(gn[i]) * msg[i] over T * n_embd floats (out may alias cur).
+void inkling2_loop_blend(const float* cur, const float* msg, const float* fg, const float* gn, float* out,
+                         int64_t n_embd, int n_tokens, void* stream);
 /// b70-local (tensor-parallel slices): dst[t * dst_ld + col0 + i] = src[t * w + i] for t < rows, i < w; src may be
 /// mapped host memory
 void inkling2_put_cols(float* dst, int64_t dst_ld, int64_t col0, const float* src, int64_t w, int64_t rows, void* stream);

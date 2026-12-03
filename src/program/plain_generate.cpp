@@ -996,7 +996,7 @@ int plain_main(int argc, char** argv) {
     }
     if (serve) {
         // b70-local: Inkling 2's image token (<|unused_200054|>, transformers' Inkling2Config.image_token_id)
-        const int32_t img_token = vision && arch == "inkling2" ? 200054 : -1;
+        const int32_t img_token = vision && (arch == "inkling2" || arch == "inkling2_loop") ? 200054 : -1;
         return plain_serve(model, opt, arch, eos.empty() ? eos_tokens(gguf) : eos, profile_save, save_min, cache,
                            img_token);
     }

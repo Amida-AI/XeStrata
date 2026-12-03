@@ -963,6 +963,13 @@ bool PlainModel::open_experts(std::string& err) {
     for (int64_t l = lb_; l < le_; ++l)
         if (s.layer_routes(l)) moe_local_.push_back(s.moe_index(l));
     moe_trunk_ = (int64_t) moe_local_.size();
+    moe_rings_.clear();
+    if (ink_ && !ivisits_.empty()) {
+        for (const IVisit& v : ivisits_)
+            if (s.layer_routes(v.l)) moe_rings_.push_back(s.moe_index(v.l));
+    } else {
+        moe_rings_.assign(moe_local_.begin(), moe_local_.begin() + moe_trunk_);
+    }
     if (has_mtp_) moe_local_.push_back(L - 1);
     const int64_t LS = (int64_t) moe_local_.size();
     level_zero_ = Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero;
@@ -1589,13 +1596,12 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens) const
         parts.push_back({gdn_state_[g], state_bytes_});
         parts.push_back({gdn_conv_[g], conv_bytes_});
     }
-    if (ink_) {   // b70-local, Inkling 2: per layer its convolutions' histories and the K/V rows of the tokens
+    if (ink_) {   // b70-local, Inkling 2: per visit its convolutions' histories and the K/V rows of the tokens
         const size_t kvw = (size_t) (nkv_ * s.key_length) * 4;
-        for (int64_t l = lb_; l < le_; ++l) {
-            const IBlock& b = iblocks_[(size_t) l];
-            parts.push_back({b.conv, (size_t) i_conv_floats_ * 4});
-            parts.push_back({b.kc, (size_t) tokens * kvw});
-            parts.push_back({b.vc, (size_t) tokens * kvw});
+        for (const IVisit& v : ivisits_) {
+            parts.push_back({v.conv, (size_t) i_conv_floats_ * 4});
+            parts.push_back({v.kc, (size_t) tokens * kvw});
+            parts.push_back({v.vc, (size_t) tokens * kvw});
         }
         return parts;
     }
@@ -2132,8 +2138,7 @@ bool PlainModel::ep_relay(strata::gpu::Graph* g, int T, std::string& err) {
             return false;
         }
         (void) strata::gpu::stream_idle(cs_);
-        uint32_t phases = 0;
-        for (int64_t l = lb_; l < le_; ++l) phases += spec_.layer_routes(l) ? (tp_ ? 3u : 1u) : 0u;
+        uint32_t phases = (uint32_t) moe_rings_.size() * (tp_ ? 3u : 1u);
         const auto t0 = std::chrono::steady_clock::now();
         for (size_t j = 0; j < hs.size(); ++j) {   // a watch only: 30 s without a helper's last phase is an error
             const volatile uint32_t* f = epr_.flag + j * kEpFlagStride;
@@ -2175,8 +2180,7 @@ bool PlainModel::ep_relay(strata::gpu::Graph* g, int T, std::string& err) {
         return false;
     }
     (void) strata::gpu::stream_idle(cs_);
-    int64_t rings = 0;
-    for (int64_t l = lb_; l < le_; ++l) rings += spec_.layer_routes(l) ? 1 : 0;
+    int64_t rings = (int64_t) moe_rings_.size();
     const auto t0 = std::chrono::steady_clock::now();
     auto spin = [&](const volatile uint32_t* f, uint32_t v, const char* what) {
         for (uint32_t n = 0; *f < v; ++n)
@@ -2371,7 +2375,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     if (hand_in != nullptr) std::memcpy(h_in_, hand_in, (size_t) T * (size_t) hand_w_ * 4);
     pcie_probe_before();
     const auto t0 = std::chrono::steady_clock::now();
-    if (!launch_serve(exec_[(size_t) T], segs_[(size_t) T], moe_trunk_, moe_local_.data(), T, err)) return false;
+    if (!launch_serve(exec_[(size_t) T], segs_[(size_t) T], (int64_t) moe_rings_.size(), moe_rings_.data(), T, err)) return false;
     if (last()) {
         k::SamplerParams sp = sampler_;
         sp.counter = (uint64_t) pos;   // row t's draw: position pos + t
@@ -2393,15 +2397,17 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
         glm5_decode_prof_read(this, kda, lb_, le_);
     }
     if (ink_) {
-        std::vector<char> swa(iblocks_.size(), 0);
-        for (size_t i = 0; i < swa.size(); ++i) swa[i] = iblocks_[i].swa ? 1 : 0;
-        ink_decode_prof_read(this, swa, lb_, le_);
-        if (win_.ep() && T == 1)
-            for (PlainModel* st : root_->chain())
-                if (st != this) {
-                    const OnDevice on(st->dev_);
-                    ink_assist_prof_read(st, lb_, le_);
-                }
+        if (!spec_.is_loop()) {
+            std::vector<char> swa(iblocks_.size(), 0);
+            for (size_t i = 0; i < swa.size(); ++i) swa[i] = iblocks_[i].swa ? 1 : 0;
+            ink_decode_prof_read(this, swa, lb_, le_);
+            if (win_.ep() && T == 1)
+                for (PlainModel* st : root_->chain())
+                    if (st != this) {
+                        const OnDevice on(st->dev_);
+                        ink_assist_prof_read(st, lb_, le_);
+                    }
+        }
     }
     if (disp_.failed) {
         err = std::string("plain model: the CPU experts: ") + (disp_.fail ? disp_.fail : "failed");
@@ -2707,11 +2713,10 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
 bool PlainModel::rollback(int n, std::string& err) {
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
-        if (st->ink_)   // b70-local: Inkling 2's convolution histories (the attention's cells are rewritten in turn)
-            for (int64_t l = st->lb_; l < st->le_; ++l) {
-                const IBlock& b = st->iblocks_[(size_t) l];
-                if (b.conv_snap != nullptr &&
-                    !strata::gpu::copy_async(b.conv, b.conv_snap + (size_t) n * (size_t) st->i_conv_floats_,
+        if (st->ink_)   // b70-local: Inkling 2's convolution histories (per visit; the attention's cells are rewritten in turn)
+            for (const IVisit& v : st->ivisits_) {
+                if (v.conv_snap != nullptr &&
+                    !strata::gpu::copy_async(v.conv, v.conv_snap + (size_t) n * (size_t) st->i_conv_floats_,
                                              (size_t) st->i_conv_floats_ * 4, st->cs_)) {
                     err = std::string("plain model: restoring the convolutions: ") + strata::gpu::last_error();
                     return false;

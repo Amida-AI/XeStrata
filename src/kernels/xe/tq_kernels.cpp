@@ -32,24 +32,35 @@ namespace {
 
 struct View {
     int64_t ff;
+    int64_t tb_gu;
+    int64_t tb_dn;
     const uint8_t* gate;
     const uint8_t* up;
     const uint8_t* down;
     const sycl::half* gains;
     const uint8_t* gu_sign;
     const uint8_t* d_sign;
+    const sycl::half* col_gu;
+    const sycl::half* col_dn;
 };
 inline View view(const uint8_t* blob, int64_t N) {
     View v;
-    v.ff = *(const int32_t*) blob;
+    const int32_t* hdr = reinterpret_cast<const int32_t*>(blob);
+    v.ff = hdr[0];
+    v.tb_gu = hdr[2] != 0 ? hdr[2] : kTqTileBytes;
+    v.tb_dn = hdr[3] != 0 ? hdr[3] : kTqTileBytes;
+    const bool has_col = hdr[4] != 0;
     const uint8_t* b = blob + 256;
-    const size_t gu = (size_t) (v.ff / 16) * (size_t) (N / 16) * kTqTileBytes, dn = gu;
+    const size_t tiles = (size_t) (v.ff / 16) * (size_t) (N / 16);
+    const size_t gu = tiles * (size_t) v.tb_gu, dn = tiles * (size_t) v.tb_dn;
     v.gate = b;
     v.up = b + gu;
     v.down = b + 2 * gu;
     v.gains = (const sycl::half*) (b + 2 * gu + dn);
     v.gu_sign = (const uint8_t*) (v.gains + 2 * v.ff + N);
     v.d_sign = v.gu_sign + N / 8;
+    v.col_gu = has_col ? reinterpret_cast<const sycl::half*>(v.d_sign + v.ff / 8) : nullptr;
+    v.col_dn = has_col ? (v.col_gu + N) : nullptr;
     return v;
 }
 
@@ -80,9 +91,11 @@ sycl::event gemv(sycl::queue& q, size_t cg, const unsigned long long* grp_ptr, c
                 const bool up = GU && band >= ffb;
                 const int64_t rb = up ? band - ffb : band;   // the band in its matrix
                 const int64_t K = GU ? N : v.ff, NC = K / 16, nblk = (NC + 15) / 16, per = (nblk + S - 1) / S;
+                const int64_t tb = GU ? v.tb_gu : v.tb_dn;
                 const uint8_t* M = GU ? (up ? v.up : v.gate) : v.down;
-                const uint8_t* bandp = M + (size_t) rb * (size_t) NC * kTqTileBytes;
+                const uint8_t* bandp = M + (size_t) rb * (size_t) NC * (size_t) tb;
                 const uint8_t* sgn = GU ? v.gu_sign : v.d_sign;
+                const sycl::half* col = GU ? v.col_gu : v.col_dn;
                 const int64_t blk0 = sl * per, blk1 = sycl::min(nblk, blk0 + per);
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
                 // a pass takes up to EPM entries (each code decoded once for them); a single entry its own pass, so that
@@ -134,42 +147,76 @@ sycl::event gemv(sycl::queue& q, size_t cg, const unsigned long long* grp_ptr, c
                                 }
                             xs[j] = 0.0f;
 #pragma unroll
-                            for (int i = 0; i < 16; ++i) { xv[j][i] = live ? xv[j][i] * (0.125f / 147.8f) : 0.0f; xs[j] += xv[j][i]; }
+                            for (int i = 0; i < 16; ++i) {
+                                const float cm = (live && col != nullptr) ? (float) col[c * 16 + i] : 1.0f;
+                                xv[j][i] = live ? xv[j][i] * (0.125f / 147.8f) * cm : 0.0f;
+                                xs[j] += xv[j][i];
+                            }
                         }
                         }
                         if (!live) continue;
-                        // the pointer steps by nt from the last read (AGENTS.md: IGC 2.27-2.30's GEP simplification misreads
-                        // constant multiples of a runtime stride)
-                        const uint32_t* B = (const uint32_t*) (bandp + (size_t) c0 * kTqTileBytes);
-                        uint32_t d[16];
-                        const uint32_t* p = B + lane;
-#pragma unroll
-                        for (int i = 0; i < 16; ++i) { d[i] = *p; p += nt; }
-                        const uint32_t d16 = ((const uint16_t*) (p - lane))[lane];
 #pragma unroll
                         for (int j = 0; j < EP; ++j)
 #pragma unroll
                             for (int r = 0; r < 16; ++r) acc[j][r] -= 510.0f * xs[j];
-                        auto tw = [&](int k) -> uint32_t { return k < 32 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d16; };
-                        uint32_t s = tw(0);
-                        {
-                            const float w = (float) tq_bsum(s * 34038481u + 76625530u);
+                        if (tb == kTq1TileBytes) {
+                            const uint32_t* B = (const uint32_t*) (bandp + (size_t) c0 * kTq1TileBytes);
+                            uint32_t d[8];
+                            const uint32_t* p = B + lane;
 #pragma unroll
-                            for (int j = 0; j < EP; ++j) acc[j][0] += w * xv[j][0];
-                        }
+                            for (int i = 0; i < 8; ++i) { d[i] = *p; p += nt; }
+                            const uint32_t d8 = ((const uint16_t*) (p - lane))[lane];
+                            auto tw = [&](int k) -> uint32_t { return k < 16 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d8; };
+                            uint32_t s = tw(0) & 0x3FFFu;
+                            {
+                                const float w = (float) tq_bsum(s * 34038481u + 76625530u);
 #pragma unroll
-                        for (int wd = 0; wd < 32; ++wd) {
-                            const uint32_t U = s | (tw(1 + wd) << 14);
-#pragma unroll
-                            for (int u = 1; u <= 8; ++u) {
-                                const int t = wd * 8 + u;
-                                if (t > 255) break;
-                                const uint32_t z = tq_bits(U, 2 * u, 14);
-                                const float w = (float) tq_bsum(z * 34038481u + 76625530u);
-#pragma unroll
-                                for (int j = 0; j < EP; ++j) acc[j][t >> 4] += w * xv[j][t & 15];
+                                for (int j = 0; j < EP; ++j) acc[j][0] += w * xv[j][0];
                             }
-                            s = (U >> 16) & 0x3FFFu;
+#pragma unroll
+                            for (int wd = 0; wd < 16; ++wd) {
+                                const uint32_t U = s | (tw(1 + wd) << 14);
+#pragma unroll
+                                for (int u = 1; u <= 16; ++u) {
+                                    const int t = wd * 16 + u;
+                                    if (t > 255) break;
+                                    const uint32_t z = tq_bits(U, u, 14);
+                                    const float w = (float) tq_bsum(z * 34038481u + 76625530u);
+#pragma unroll
+                                    for (int j = 0; j < EP; ++j) acc[j][t >> 4] += w * xv[j][t & 15];
+                                }
+                                s = (U >> 16) & 0x3FFFu;
+                            }
+                        } else {
+                            // the pointer steps by nt from the last read (AGENTS.md: IGC 2.27-2.30's GEP simplification misreads
+                            // constant multiples of a runtime stride)
+                            const uint32_t* B = (const uint32_t*) (bandp + (size_t) c0 * kTqTileBytes);
+                            uint32_t d[16];
+                            const uint32_t* p = B + lane;
+#pragma unroll
+                            for (int i = 0; i < 16; ++i) { d[i] = *p; p += nt; }
+                            const uint32_t d16 = ((const uint16_t*) (p - lane))[lane];
+                            auto tw = [&](int k) -> uint32_t { return k < 32 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d16; };
+                            uint32_t s = tw(0) & 0x3FFFu;
+                            {
+                                const float w = (float) tq_bsum(s * 34038481u + 76625530u);
+#pragma unroll
+                                for (int j = 0; j < EP; ++j) acc[j][0] += w * xv[j][0];
+                            }
+#pragma unroll
+                            for (int wd = 0; wd < 32; ++wd) {
+                                const uint32_t U = s | (tw(1 + wd) << 14);
+#pragma unroll
+                                for (int u = 1; u <= 8; ++u) {
+                                    const int t = wd * 8 + u;
+                                    if (t > 255) break;
+                                    const uint32_t z = tq_bits(U, 2 * u, 14);
+                                    const float w = (float) tq_bsum(z * 34038481u + 76625530u);
+#pragma unroll
+                                    for (int j = 0; j < EP; ++j) acc[j][t >> 4] += w * xv[j][t & 15];
+                                }
+                                s = (U >> 16) & 0x3FFFu;
+                            }
                         }
                     }
 #pragma unroll
@@ -255,9 +302,13 @@ sycl::event tq_rot(sycl::queue& q, const unsigned long long* grp_ptr, const int3
                     xv[i] = (lane & m) ? o - xv[i] : xv[i] + o;
                 }
             if (!live) return;
+            const sycl::half* col = GU ? v.col_gu : v.col_dn;
             float* xo = xr + (size_t) e * (size_t) (GU ? N : ldx) + c * 16;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) xo[i] = xv[i] * (0.125f / 147.8f);
+            for (int i = 0; i < 16; ++i) {
+                const float cm = col != nullptr ? (float) col[c * 16 + i] : 1.0f;
+                xo[i] = xv[i] * (0.125f / 147.8f) * cm;
+            }
         });
     });
 }

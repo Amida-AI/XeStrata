@@ -53,7 +53,8 @@ struct ExpertLayout {
     /// The offsets carry their file in the top byte (mixed_src): shard s of mixed_files, the GGUF's split parts.
     bool mixed = false;
     std::vector<int32_t> e_ff;
-    std::vector<uint64_t> e_bytes, e_src, e_gsrc, book_src;
+    std::vector<uint8_t> e_tb_gu, e_tb_dn;   ///< tq layers: tile bytes (34 for k=1, 66 for k=2) of gate/up and down
+    std::vector<uint64_t> e_bytes, e_src, e_gsrc, e_csrc, book_src;   ///< e_csrc: 2 per expert (.tq_col of gu, down; ~0ull = none)
     std::vector<std::string> mixed_files;   ///< the shards' paths, in shard order
     static constexpr int kMixedShardShift = 56;
     static uint64_t mixed_src(size_t shard, uint64_t off) { return ((uint64_t) shard << kMixedShardShift) | off; }

@@ -47,25 +47,33 @@ inline uint32_t tq_bits(uint32_t v, uint32_t off, uint32_t n) {
 #endif
 }
 
-inline constexpr int64_t kTqTileBytes = 66;            ///< a 16x16 tile: 2 bytes of start state, 255 2-bit symbols
+inline constexpr int64_t kTqTileBytes = 66;            ///< a k=2 16x16 tile: 2 bytes of start state, 255 2-bit symbols
+inline constexpr int64_t kTq1TileBytes = 34;           ///< a k=1 16x16 tile: 2 bytes of start state, 255 1-bit symbols
 inline constexpr int32_t kTqMagic = 0x32515454;        ///< "TTQ2", the blob header's second int32
 /// The blob's bytes for an expert of width ff (multiple of 64) and model width N (multiple of 64), 256-aligned.
-inline uint64_t tq_blob_bytes(int64_t N, int64_t ff) {
-    const uint64_t codes = 3 * (uint64_t) (ff / 16) * (uint64_t) (N / 16) * (uint64_t) kTqTileBytes;
-    return (256 + codes + 2 * (uint64_t) (2 * ff + N) + (uint64_t) (N / 8) + (uint64_t) (ff / 8) + 255) & ~(uint64_t) 255;
+/// Header [0..256): int32 ff, int32 kTqMagic, int32 tb_gu (34 or 66; 0 => 66), int32 tb_dn (34 or 66; 0 => 66), int32 has_col.
+inline uint64_t tq_blob_bytes(int64_t N, int64_t ff, int64_t tb_gu = kTqTileBytes, int64_t tb_dn = kTqTileBytes,
+                              bool has_col = false) {
+    const uint64_t tiles = (uint64_t) (ff / 16) * (uint64_t) (N / 16);
+    const uint64_t codes = tiles * (uint64_t) (2 * tb_gu + tb_dn);
+    const uint64_t cols = has_col ? 2 * (uint64_t) (N + ff) : 0;
+    return (256 + codes + 2 * (uint64_t) (2 * ff + N) + (uint64_t) (N / 8) + (uint64_t) (ff / 8) + cols + 255) &
+           ~(uint64_t) 255;
 }
-/// One band (16 rows) of nc tiles from the GGUF's order to the kernels' (blocks of 16 tiles, lane-interleaved dwords:
-/// dword i of tile l of a block of nt tiles at [i * nt + l], its bytes 64-65 at halfword l after the 16 nt dwords).
-inline void tq_repack_band(const uint8_t* src, uint8_t* dst, int64_t nc) {
+/// One band (16 rows) of nc tiles (each `tb` = 34 or 66 bytes) from the GGUF's order to the kernels' (blocks of 16
+/// tiles, lane-interleaved dwords: dword i of tile l of a block of nt tiles at [i * nt + l], its trailing 2 bytes at
+/// halfword l after the ndw * nt dwords).
+inline void tq_repack_band(const uint8_t* src, uint8_t* dst, int64_t nc, int64_t tb = kTqTileBytes) {
+    const int ndw = (int) (tb / 4);
     for (int64_t c0 = 0; c0 < nc; c0 += 16) {
         const int64_t nt = nc - c0 < 16 ? nc - c0 : 16;
-        const uint8_t* s = src + c0 * kTqTileBytes;
-        uint8_t* d = dst + c0 * kTqTileBytes;
+        const uint8_t* s = src + c0 * tb;
+        uint8_t* d = dst + c0 * tb;
         for (int64_t l = 0; l < nt; ++l) {
-            for (int i = 0; i < 16; ++i)
-                for (int b = 0; b < 4; ++b) d[(i * nt + l) * 4 + b] = s[l * kTqTileBytes + 4 * i + b];
-            d[64 * nt + 2 * l] = s[l * kTqTileBytes + 64];
-            d[64 * nt + 2 * l + 1] = s[l * kTqTileBytes + 65];
+            for (int i = 0; i < ndw; ++i)
+                for (int b = 0; b < 4; ++b) d[(i * nt + l) * 4 + b] = s[l * tb + 4 * i + b];
+            d[4 * ndw * nt + 2 * l] = s[l * tb + 4 * ndw];
+            d[4 * ndw * nt + 2 * l + 1] = s[l * tb + 4 * ndw + 1];
         }
     }
 }

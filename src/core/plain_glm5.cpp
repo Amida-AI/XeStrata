@@ -434,6 +434,14 @@ int q8v3_min_out() { static const int v = [] { const char* e = std::getenv("STRA
 }  // namespace
 
 void PlainModel::gproj(const W& w, const float* x, float* y, int T, bool quantized, strata::gpu::Stream cs) {
+    if (w.type == 30) {   // kBF16
+        k::bf16_gemv_fp32_mmvf_multi(x, w.n_in, static_cast<const uint16_t*>(w.data), y, w.n_out, w.n_in, w.n_out, T, cs);
+        return;
+    }
+    if (w.type == 0) {    // kF32
+        k::f32_gemv_fp32_mmvf_multi(x, w.n_in, static_cast<const float*>(w.data), y, w.n_out, w.n_in, w.n_out, T, cs);
+        return;
+    }
     // b70-local: STRATA_Q8_DPAS - the MTP window's Q8_0 projections on int8 XMX (x: the floats g_xq_ came from, if quantized)
     if (w.type == k::kNativeQ8Rows && k::native_q8_dpas_enabled() && T >= k::native_q8_dpas_min_tokens() &&
         k::native_q8_rows_dpas(w.data, x, y, (int) w.n_in, (int) w.n_out, T, cs))

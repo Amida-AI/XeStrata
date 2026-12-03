@@ -247,7 +247,8 @@ private:
     /// The file's MTP layer is run: by the last stage (has_mtp_); the rest keep the recurrent states' copies for it
     bool model_mtp_ = false;
     std::vector<int64_t> moe_local_;   ///< the MoE layers of this stage's blocks, the MTP layer's last
-    int64_t moe_trunk_ = 0;            ///< of them the trunk's: the window's rings
+    std::vector<int64_t> moe_rings_;   ///< the trunk MoE layers in execution order (per visit for inkling2_loop)
+    int64_t moe_trunk_ = 0;            ///< of moe_local_ the trunk's
     int64_t hand_w_ = 0;               ///< the hand-off's floats a row
     float *h_in_ = nullptr, *m_in_ = nullptr;       ///< mapped: a later stage's input rows
     float *h_hand_ = nullptr, *m_hand_ = nullptr;   ///< mapped: an earlier stage's output rows
@@ -465,16 +466,24 @@ private:
     // short convolutions, the attention residuals over the block inputs, the sigmoid router and SITU experts
     struct IBlock {
         bool swa = false;
+        bool is_core = false;
         int64_t extent = 0;                   ///< the bias table's offsets (the window on a sliding layer)
         int n_aq = 0;                         ///< the attention input's residual queries (0 on layer 0, 1 or 3)
         W q, k, v, o, gate, rel, sink, kproj, vproj;
+        struct LoopCtrl { W down, forget, gain; } ctrl[4];   ///< inkling2_loop: 0=q, 1=k, 2=v, 3=ffn
+        const float* loop_msg_rq = nullptr;   ///< inkling2_loop: F32 [4, N]
         const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *v_norm = nullptr, *ffn_norm = nullptr;
         const float *q_clip = nullptr, *rel_clip = nullptr, *rel_table = nullptr;
         const float *k_conv = nullptr, *v_conv = nullptr, *attn_post_conv = nullptr, *ffn_post_conv = nullptr;
         const float *attn_rq = nullptr, *ffn_rq = nullptr, *router = nullptr, *router_b = nullptr;
         const uint16_t* router16 = nullptr;   ///< b70-local: the router as BF16 when every value is one (the checkpoint's)
-        float *kc = nullptr, *vc = nullptr, *conv = nullptr;   ///< the cache ([cells][nkv D] F32) and conv history
-        float* conv_snap = nullptr;   ///< b70-local: the history after each of a window's rows 0 .. n_snap_ - 1
+        float *kc = nullptr, *vc = nullptr, *conv = nullptr;   ///< pass-0 view (per-visit state lives in ivisits_)
+        float* conv_snap = nullptr;
+    };
+    struct IVisit {
+        int64_t l = 0;
+        int pass = 0;
+        float *kc = nullptr, *vc = nullptr, *conv = nullptr, *conv_snap = nullptr;
     };
     /// b70-local: STRATA_INK_SPEC=lookup|dspark - speculative decoding on Inkling 2 (the drafts: ink_draft)
     bool ink_spec_ = false;
@@ -517,11 +526,15 @@ private:
     bool dspark_draft(int n, std::string& err);
     bool ink_ = false;
     std::vector<IBlock> iblocks_;
+    std::vector<IVisit> ivisits_;
     int64_t i_nblocks_ = 0;                   ///< the attention residuals' blocks over the whole trunk
-    int64_t i_conv_floats_ = 0;               ///< a layer's convolution history (K, V, attention out, MoE out)
+    int64_t i_bank_blocks_ = 0;               ///< inkling2_loop: blocks in bank ((loop_end - loop_start) / B - 1)
+    int64_t i_conv_floats_ = 0;               ///< a visit's convolution history (K, V, attention out, MoE out)
     const float *i_tok_norm_ = nullptr, *i_out_rq_ = nullptr;
     float *i_blocks_ = nullptr;               ///< [blocks][max_t][N]: the block inputs (handed on between stages)
     float *i_in_ = nullptr;                   ///< [3][max_t][N]: the residual mixes
+    float *i_h0_ = nullptr, *i_bank_ = nullptr, *i_bank_out_ = nullptr, *i_msg_ = nullptr, *i_lin_ = nullptr,
+          *i_lcat_ = nullptr, *i_lg_ = nullptr, *i_lfg_ = nullptr, *i_lgn_ = nullptr;
     float *i_hk_ = nullptr, *i_hv_ = nullptr, *i_q_ = nullptr, *i_kr_ = nullptr, *i_vr_ = nullptr, *i_k_ = nullptr,
           *i_v_ = nullptr, *i_r_ = nullptr, *i_sink_ = nullptr, *i_gate_ = nullptr, *i_kp_ = nullptr, *i_vp_ = nullptr,
           *i_att_ = nullptr, *i_o_ = nullptr;
@@ -578,8 +591,8 @@ private:
     }
     TpCut tp_cut(int64_t l, int64_t rows, bool o) const;
     int64_t tp_wmax_qg_ = 0;                        ///< the widest q / gate slice of any stage (a relay slot's [T][2 x it])
-    bool record_iblock(const IBlock& b, int64_t l, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
-                       strata::gpu::Stream cs, std::string& err);
+    bool record_iblock(const IBlock& b, const IVisit& vis, int v_idx, int& n_blocks, int T, uint32_t& ring,
+                       std::vector<strata::gpu::Graph*>& segs, strata::gpu::Stream cs, std::string& err);
     /// `mtp`: the MTP layer's block, without the mHC mixes
     bool load_gblock(const GgufModel& m, int64_t l, GBlock& b, std::string& err, bool mtp = false);
     bool reset_glm5(std::string& err);

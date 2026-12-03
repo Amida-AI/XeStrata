@@ -114,6 +114,7 @@ PRE_TYPES = {
     "glm4": (CHATGLM4_PATTERN, True, "llama.cpp de7fa0a3 src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)"),
     "glm5": (CHATGLM4_PATTERN, True, "llama.cpp de7fa0a3 src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)"),
     "inkling2": (INKLING2_PATTERN, True, "Inkling 2 Small tokenizer.json pre_tokenizer Split (b70-local 11-17)"),
+    "inkling2_loop": (INKLING2_PATTERN, True, "Inkling 2 Loop tokenizer.json pre_tokenizer Split"),
 }
 
 

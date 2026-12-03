@@ -61,24 +61,35 @@ half* scratch(sycl::queue& q, size_t n, int slot) {
 
 struct View {
     int64_t ff;
+    int64_t tb_gu;
+    int64_t tb_dn;
     const uint8_t* gate;
     const uint8_t* up;
     const uint8_t* down;
     const half* gains;
     const uint8_t* gu_sign;
     const uint8_t* d_sign;
+    const half* col_gu;
+    const half* col_dn;
 };
 inline View view(const uint8_t* blob, int64_t N) {
     View v;
-    v.ff = *(const int32_t*) blob;
+    const int32_t* hdr = reinterpret_cast<const int32_t*>(blob);
+    v.ff = hdr[0];
+    v.tb_gu = hdr[2] != 0 ? hdr[2] : kTqTileBytes;
+    v.tb_dn = hdr[3] != 0 ? hdr[3] : kTqTileBytes;
+    const bool has_col = hdr[4] != 0;
     const uint8_t* b = blob + 256;
-    const size_t gu = (size_t) (v.ff / 16) * (size_t) (N / 16) * kTqTileBytes;
+    const size_t tiles = (size_t) (v.ff / 16) * (size_t) (N / 16);
+    const size_t gu = tiles * (size_t) v.tb_gu, dn = tiles * (size_t) v.tb_dn;
     v.gate = b;
     v.up = b + gu;
     v.down = b + 2 * gu;
-    v.gains = (const half*) (b + 3 * gu);
+    v.gains = (const half*) (b + 2 * gu + dn);
     v.gu_sign = (const uint8_t*) (v.gains + 2 * v.ff + N);
     v.d_sign = v.gu_sign + N / 8;
+    v.col_gu = has_col ? reinterpret_cast<const half*>(v.d_sign + v.ff / 8) : nullptr;
+    v.col_dn = has_col ? (v.col_gu + N) : nullptr;
     return v;
 }
 
@@ -98,6 +109,7 @@ sycl::event rotate(sycl::queue& q, size_t cg, const unsigned long long* grp_ptr,
             const bool live = c * 16 < K;
             const int64_t cc = live ? c : 0;
             const uint8_t* sgn = down ? v.d_sign : v.gu_sign;
+            const half* col = down ? v.col_dn : v.col_gu;
             const uint32_t sb = (uint32_t) sgn[2 * cc] | ((uint32_t) sgn[2 * cc + 1] << 8);
             for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
                 const float* xp = in + (size_t) (down ? e : ent_tok[e]) * (size_t) ld_in + cc * 16;
@@ -117,10 +129,13 @@ sycl::event rotate(sycl::queue& q, size_t cg, const unsigned long long* grp_ptr,
                         xv[i] = (lane & m) ? o - xv[i] : xv[i] + o;
                     }
                 if (live) {
-                    sycl::vec<float, 16> v;
+                    sycl::vec<float, 16> vo;
 #pragma unroll
-                    for (int i = 0; i < 16; ++i) v[i] = xv[i] * 0.125f;
-                    *reinterpret_cast<sycl::vec<half, 16>*>(out + (size_t) e * (size_t) ld_out + c * 16) = v.convert<half>();
+                    for (int i = 0; i < 16; ++i) {
+                        const float cm = col != nullptr ? (float) col[c * 16 + i] : 1.0f;
+                        vo[i] = xv[i] * 0.125f * cm;
+                    }
+                    *reinterpret_cast<sycl::vec<half, 16>*>(out + (size_t) e * (size_t) ld_out + c * 16) = vo.convert<half>();
                 }
             }
         }
@@ -159,9 +174,10 @@ struct TqXmx {
             const int64_t ff = v.ff;
             if (!DOWN && r0 >= ff) continue;   // the same for the whole work-group
             const int64_t K = DOWN ? ff : N, NC = K / 16;
+            const int64_t tb = DOWN ? v.tb_dn : v.tb_gu;
             const uint8_t* M = DOWN ? v.down : (up ? v.up : v.gate);
             const int64_t band = r0 / 16 + sgid;   // this sub-group's band
-            const uint8_t* bandp = M + (size_t) band * (size_t) NC * kTqTileBytes;
+            const uint8_t* bandp = M + (size_t) band * (size_t) NC * (size_t) tb;
             const half* gains = v.gains + (DOWN ? 2 * ff : (up ? ff : 0));
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
             for (int e = e0; e < e1; e += EP) {
@@ -175,36 +191,57 @@ struct TqXmx {
                     const int nt = (int) sycl::min<int64_t>(16, NC - c0);   // a multiple of 4
                     half* w = wtp + (size_t) sgid * 16 * KC + lane * 16;
                     if (lane < nt) {
-                        const uint32_t* p = (const uint32_t*) (bandp + (size_t) c0 * kTqTileBytes) + lane;
-                        uint32_t d[16];
-#pragma unroll
-                        for (int i = 0; i < 16; ++i) { d[i] = *p; p += nt; }   // steps by nt (AGENTS.md: IGC's GEP simplification)
-                        const uint32_t d16 = ((const uint16_t*) (p - lane))[lane];
-                        auto tw = [&](int k) -> uint32_t { return k < 32 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d16; };
-                        // the code's integer value (-510 .. 510, exact in FP16; its 1/147.8 goes on the row gains)
                         auto val = [](uint32_t z) { return tq_bsum510(z * 34038481u + 76625530u); };
-                        // a row's 16 values, then one conversion and one 32-byte store (inserting FP16 lanes one by one
-                        // into a vector was 10x slower)
                         auto put = [&](const int32_t* f, int r) {
                             sycl::vec<int32_t, 16> v;
 #pragma unroll
                             for (int i = 0; i < 16; ++i) v[i] = f[i];
                             *reinterpret_cast<sycl::vec<half, 16>*>(w + r * KC) = v.convert<half>();
                         };
-                        uint32_t s = tw(0);
-                        int32_t row[16];
-                        row[0] = val(s);
+                        if (tb == kTq1TileBytes) {
+                            const uint32_t* p = (const uint32_t*) (bandp + (size_t) c0 * kTq1TileBytes) + lane;
+                            uint32_t d[8];
 #pragma unroll
-                        for (int wd = 0; wd < 32; ++wd) {
-                            const uint32_t U = s | (tw(1 + wd) << 14);
+                            for (int i = 0; i < 8; ++i) { d[i] = *p; p += nt; }
+                            const uint32_t d8 = ((const uint16_t*) (p - lane))[lane];
+                            auto tw = [&](int k) -> uint32_t { return k < 16 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d8; };
+                            uint32_t s = tw(0) & 0x3FFFu;
+                            int32_t row[16];
+                            row[0] = val(s);
 #pragma unroll
-                            for (int u = 1; u <= 8; ++u) {
-                                const int t = wd * 8 + u;
-                                if (t > 255) break;
-                                row[t & 15] = val(tq_bits(U, 2 * u, 14));
-                                if ((t & 15) == 15) put(row, t >> 4);
+                            for (int wd = 0; wd < 16; ++wd) {
+                                const uint32_t U = s | (tw(1 + wd) << 14);
+#pragma unroll
+                                for (int u = 1; u <= 16; ++u) {
+                                    const int t = wd * 16 + u;
+                                    if (t > 255) break;
+                                    row[t & 15] = val(tq_bits(U, u, 14));
+                                    if ((t & 15) == 15) put(row, t >> 4);
+                                }
+                                s = (U >> 16) & 0x3FFFu;
                             }
-                            s = (U >> 16) & 0x3FFFu;
+                        } else {
+                            const uint32_t* p = (const uint32_t*) (bandp + (size_t) c0 * kTqTileBytes) + lane;
+                            uint32_t d[16];
+#pragma unroll
+                            for (int i = 0; i < 16; ++i) { d[i] = *p; p += nt; }   // steps by nt (AGENTS.md: IGC's GEP simplification)
+                            const uint32_t d16 = ((const uint16_t*) (p - lane))[lane];
+                            auto tw = [&](int k) -> uint32_t { return k < 32 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d16; };
+                            uint32_t s = tw(0) & 0x3FFFu;
+                            int32_t row[16];
+                            row[0] = val(s);
+#pragma unroll
+                            for (int wd = 0; wd < 32; ++wd) {
+                                const uint32_t U = s | (tw(1 + wd) << 14);
+#pragma unroll
+                                for (int u = 1; u <= 8; ++u) {
+                                    const int t = wd * 8 + u;
+                                    if (t > 255) break;
+                                    row[t & 15] = val(tq_bits(U, 2 * u, 14));
+                                    if ((t & 15) == 15) put(row, t >> 4);
+                                }
+                                s = (U >> 16) & 0x3FFFu;
+                            }
                         }
                     } else {
 #pragma unroll

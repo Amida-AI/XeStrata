@@ -109,6 +109,7 @@ bool PlainModel::load_iblock(const GgufModel& m, int64_t l, IBlock& b, std::stri
         return true;
     };
     b.swa = s.swa[(size_t) l];
+    b.is_core = s.is_loop() && l >= s.loop_start && l < s.loop_end;
     b.extent = b.swa ? s.n_swa : s.rel_extent;
     b.n_aq = l == 0 ? 0 : (b.swa ? 1 : 3);
     // b70-local TP: q, gate and o as this GPU's slice of their rows
@@ -177,11 +178,22 @@ bool PlainModel::load_iblock(const GgufModel& m, int64_t l, IBlock& b, std::stri
         (uint64_t) b.sink.n_in != N || b.sink.n_out != H)
         return bad("attention projections");
     if (!b.swa && (b.kproj.n_out != KT * NKV || b.vproj.n_out != KT * NKV)) return bad("dynamic convolution taps");
-    for (const W* w : {&b.q, &b.k, &b.v, &b.o, &b.gate, &b.rel, &b.sink, &b.kproj, &b.vproj})
-        if (w->data != nullptr && w->type == kBF16) {
-            err = "plain model: a BF16 Inkling 2 projection is not run yet (quantize the dense weights)";
-            return false;
+    if (b.is_core) {
+        if (!upload_f32(m, p + "loop_msg_query.weight", N * 4, b.loop_msg_rq, err)) return false;
+        const char* cn[4] = {"q", "k", "v", "ffn"};
+        const int64_t gr = s.loop_gate_rank;
+        for (int c = 0; c < 4; ++c) {
+            const std::string cp = p + "loop_" + cn[c] + "_ctrl_";
+            if (!upload(m, cp + "down.weight", b.ctrl[c].down, err, true) ||
+                !upload(m, cp + "forget.weight", b.ctrl[c].forget, err, true) ||
+                !upload(m, cp + "gain.weight", b.ctrl[c].gain, err, true))
+                return false;
+            if ((uint64_t) b.ctrl[c].down.n_in != 2 * N || b.ctrl[c].down.n_out != gr ||
+                b.ctrl[c].forget.n_in != gr || (uint64_t) b.ctrl[c].forget.n_out != N ||
+                b.ctrl[c].gain.n_in != gr || (uint64_t) b.ctrl[c].gain.n_out != N)
+                return bad("loop controllers");
         }
+    }
     return true;
 }
 
@@ -191,6 +203,11 @@ bool PlainModel::load_inkling2(std::string& err) {
     if (s.key_length != 128 || s.value_length != 128 || s.n_rel > 32 || s.n_shortconv > 8 || s.n_expert_used > 15 ||
         s.gating != ExpertGating::Sigmoid || s.n_embd % 256 != 0 || s.n_dense_lead != 0) {
         err = "plain model: an Inkling 2 shape this engine's kernels are not built for";
+        return false;
+    }
+    if (s.is_loop() && !(le_ <= s.loop_start || lb_ >= s.loop_end || (lb_ <= s.loop_start && s.loop_end <= le_))) {
+        err = "plain model: inkling2_loop's --layer-split cannot split inside the loop core [" +
+              std::to_string(s.loop_start) + ", " + std::to_string(s.loop_end) + ")";
         return false;
     }
     for (int64_t l = 0; l < s.n_layer; ++l)
@@ -229,7 +246,7 @@ bool PlainModel::load_inkling2(std::string& err) {
             !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err) ||
             !upload_f32(m, "output_res_query.weight", (uint64_t) s.n_embd, i_out_rq_, err))
             return false;
-        if (head_.n_in != s.n_embd || head_.n_out < n_vocab_ || head_.type == kBF16) {
+        if (head_.n_in != s.n_embd || head_.n_out < n_vocab_) {
             err = "plain model: output.weight's shape or type";
             return false;
         }
@@ -259,34 +276,49 @@ bool PlainModel::load_inkling2(std::string& err) {
         }
     }
     i_nblocks_ = (s.n_layer + s.attn_res_block - 1) / s.attn_res_block;
+    const bool stage_has_loop = s.is_loop() && lb_ <= s.loop_start && s.loop_end <= le_;
+    const int64_t core_blocks = stage_has_loop ? (s.loop_end - s.loop_start) / s.attn_res_block : 0;
+    i_bank_blocks_ = stage_has_loop ? std::max<int64_t>(0, core_blocks - 1) : 0;
 
-    // per-sequence state: per layer the K/V cache (a cell a position) and the four convolutions' histories
+    // Build this stage's ordered visit schedule (1 visit per layer when non-looped; prelude + P x core + coda when looped)
+    ivisits_.clear();
+    if (stage_has_loop) {
+        for (int64_t l = lb_; l < s.loop_start; ++l) ivisits_.push_back({l, 0});
+        for (int p = 0; p < (int) s.loop_count; ++p)
+            for (int64_t l = s.loop_start; l < s.loop_end; ++l) ivisits_.push_back({l, p});
+        for (int64_t l = s.loop_end; l < le_; ++l) ivisits_.push_back({l, 0});
+    } else {
+        for (int64_t l = lb_; l < le_; ++l) ivisits_.push_back({l, 0});
+    }
+
+    // per-sequence state: per visit the K/V cache (a cell a position) and the four convolutions' histories
     const int64_t cells = opt_.max_cells, KVW = nkv_ * s.key_length, N = s.n_embd, KT1 = s.n_shortconv - 1;
     i_conv_floats_ = (2 * KVW + 2 * N) * KT1;
-    for (int64_t l = lb_; l < le_; ++l) {
-        IBlock& b = iblocks_[(size_t) l];
-        if (!strata::gpu::alloc_device(&b.kc, (size_t) (cells * KVW) * 4) ||
-            !strata::gpu::alloc_device(&b.vc, (size_t) (cells * KVW) * 4) ||
-            !strata::gpu::alloc_device(&b.conv, (size_t) i_conv_floats_ * 4)) {
+    for (IVisit& v : ivisits_) {
+        if (!strata::gpu::alloc_device(&v.kc, (size_t) (cells * KVW) * 4) ||
+            !strata::gpu::alloc_device(&v.vc, (size_t) (cells * KVW) * 4) ||
+            !strata::gpu::alloc_device(&v.conv, (size_t) i_conv_floats_ * 4)) {
             err = "plain model: no VRAM for the K/V cache (" + std::to_string(cells) + " cells)";
             return false;
         }
-        allocs_.push_back(b.kc);
-        allocs_.push_back(b.vc);
-        allocs_.push_back(b.conv);
+        allocs_.push_back(v.kc);
+        allocs_.push_back(v.vc);
+        allocs_.push_back(v.conv);
+        IBlock& b = iblocks_[(size_t) v.l];
+        if (v.pass == 0) { b.kc = v.kc; b.vc = v.vc; b.conv = v.conv; }
     }
-    // b70-local: speculative decoding (STRATA_INK_SPEC): the histories after a window's rows but its last, every stage's
+    // b70-local: speculative decoding (STRATA_INK_SPEC): the histories after a window's rows but its last, every visit's
     if (const char* v = std::getenv("STRATA_INK_SPEC"); v != nullptr && v[0] != '\0' && v[0] != '0' && opt_.spec > 1) {
         opt_.spec = std::min(opt_.spec, std::min(opt_.max_t, 8));
         n_snap_ = opt_.spec - 1;
         ink_spec_ = last();
-        for (int64_t l = lb_; l < le_; ++l) {
-            IBlock& b = iblocks_[(size_t) l];
-            if (!strata::gpu::alloc_device(&b.conv_snap, (size_t) (n_snap_ * i_conv_floats_) * 4)) {
+        for (IVisit& vis : ivisits_) {
+            if (!strata::gpu::alloc_device(&vis.conv_snap, (size_t) (n_snap_ * i_conv_floats_) * 4)) {
                 err = "plain model: no VRAM for the convolutions' copies (STRATA_INK_SPEC)";
                 return false;
             }
-            allocs_.push_back(b.conv_snap);
+            allocs_.push_back(vis.conv_snap);
+            if (vis.pass == 0) iblocks_[(size_t) vis.l].conv_snap = vis.conv_snap;
         }
     }
 
@@ -377,6 +409,12 @@ bool PlainModel::load_inkling2(std::string& err) {
         !dev(&i_gate_, T * HD * 4) || !dev(&i_kp_, T * TAPS * 4) || !dev(&i_vp_, T * TAPS * 4) ||
         !dev(&i_att_, T * HD * 4) || !dev(&i_o_, T * UN * 4) || !dev(&rlog_, T * E * 4) || !dev(&ids_, T * K * 4) ||
         !dev(&w_, T * K * 4) || !dev(&moe_out_, T * UN * 4) || (tp_ && !dev(&i_tps_, T * TQS * 4)) ||
+        (stage_has_loop && (!dev(&i_h0_, T * UN * 4) ||
+                            !dev(&i_bank_, (uint64_t) std::max<int64_t>(1, i_bank_blocks_) * T * UN * 4) ||
+                            !dev(&i_bank_out_, T * UN * 4) || !dev(&i_msg_, 4 * T * UN * 4) ||
+                            !dev(&i_lin_, 3 * T * UN * 4) || !dev(&i_lcat_, T * 2 * UN * 4) ||
+                            !dev(&i_lg_, T * (uint64_t) s.loop_gate_rank * 4) ||
+                            !dev(&i_lfg_, T * UN * 4) || !dev(&i_lgn_, T * UN * 4))) ||
         !dev(&logits_, (last() ? std::min<uint64_t>(T, 8) : 1) * (uint64_t) n_vocab_ * 4)) {   // a big window's head: one row
         err = "plain model: no VRAM for the window's buffers";
         return false;
@@ -419,19 +457,22 @@ bool PlainModel::load_inkling2(std::string& err) {
     if (root_ == this) {
         int64_t n_swa = 0;
         for (int64_t l = 0; l < s.n_layer; ++l) n_swa += s.swa[(size_t) l] ? 1 : 0;
-        std::fprintf(stderr, "strata plain: Inkling 2, %lld sliding and %lld full layers, %lld blocks, %lld cells; the "
-                             "prompt in windows\n", (long long) n_swa, (long long) (s.n_layer - n_swa),
-                     (long long) i_nblocks_, (long long) cells);
+        if (s.is_loop())
+            std::fprintf(stderr, "strata plain: Inkling 2 Loop ([%lld..%lld) x %lld = %zu visits), %lld sliding and %lld full layers, %lld blocks, %lld cells; the prompt in windows\n",
+                         (long long) s.loop_start, (long long) s.loop_end, (long long) s.loop_count, ivisits_.size(),
+                         (long long) n_swa, (long long) (s.n_layer - n_swa), (long long) i_nblocks_, (long long) cells);
+        else
+            std::fprintf(stderr, "strata plain: Inkling 2, %lld sliding and %lld full layers, %lld blocks, %lld cells; the "
+                                 "prompt in windows\n", (long long) n_swa, (long long) (s.n_layer - n_swa),
+                         (long long) i_nblocks_, (long long) cells);
     }
     return true;
 }
 
 bool PlainModel::reset_inkling2(std::string& err) {
     bool ok = true;
-    for (int64_t l = lb_; l < le_; ++l) {
-        const IBlock& b = iblocks_[(size_t) l];
-        ok = ok && strata::gpu::memset(b.conv, 0, (size_t) i_conv_floats_ * 4);
-    }
+    for (const IVisit& v : ivisits_)
+        ok = ok && strata::gpu::memset(v.conv, 0, (size_t) i_conv_floats_ * 4);
     cur_ = -1;
     drafts_.clear();
     if (!ok) err = "plain model: resetting the state failed";
@@ -444,6 +485,11 @@ void glm5_decode_stamp(const void* model, int64_t l, int i, strata::gpu::Stream 
 // slices of 8 (g_xq_ holds the rows' q8_1 when `quantized`)
 void PlainModel::gproj_win(const W& w, const float* x, float* y, int TT, bool quantized, strata::gpu::Stream c) {
     static const bool q8x_on = [] { const char* v = std::getenv("STRATA_INK_Q8_XMX"); return v == nullptr || v[0] != '0'; }();
+    if (w.type == kBF16 || w.type == 0) {
+        for (int t0 = 0; t0 < TT; t0 += 8)
+            this->gproj(w, x + (size_t) t0 * (size_t) w.n_in, y + (size_t) t0 * (size_t) w.n_out, std::min(8, TT - t0), false, c);
+        return;
+    }
     {
         if (TT <= 8) { this->gproj(w, x, y, TT, quantized, c); return; }
         // a window of many rows: each slice of the weights decoded to FP16 once and multiplied with every row on the
@@ -498,54 +544,71 @@ void PlainModel::gproj_win(const W& w, const float* x, float* y, int TT, bool qu
     }
 }
 
-bool PlainModel::record_iblock(const IBlock& b, int64_t l, int T, uint32_t& ring,
+bool PlainModel::record_iblock(const IBlock& b, const IVisit& vis, int v_idx, int& n_blocks, int T, uint32_t& ring,
                                std::vector<strata::gpu::Graph*>& segs, strata::gpu::Stream cs, std::string& err) {
+    const int64_t l = vis.l;
+    const bool has_msg = b.is_core && vis.pass > 0;
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, H = s.n_head, NKV = nkv_, D = s.key_length, KVW = NKV * D, R = s.n_rel;
     const int64_t E = s.n_expert, K = s.n_expert_used, KT = s.n_shortconv, B = s.attn_res_block;
     const float eps = (float) s.rms_eps;
     const int64_t bstride = (int64_t) opt_.max_t * N;
-    // b70-local: a window past 8 tokens (an Inkling prompt window) runs the 8-row kernels (the projections' MMVQ, the
-    // router's GEMV) in slices of 8 rows; g_xq_ (the rows' q8_1) is pointed at each slice while it is recorded
     auto gproj = [&](const W& w, const float* x, float* y, int TT, bool quantized, strata::gpu::Stream c) {
         gproj_win(w, x, y, TT, quantized, c);
     };
-    float* conv_k = b.conv;
+    auto loop_gate = [&](const float* cur, const float* msg, const IBlock::LoopCtrl& ctrl, float* out) {
+        k::inkling2_loop_cat_rms(cur, msg, i_lcat_, N, T, eps, cs);
+        gproj(ctrl.down, i_lcat_, i_lg_, T, false, cs);
+        gproj(ctrl.forget, i_lg_, i_lfg_, T, false, cs);
+        gproj(ctrl.gain, i_lg_, i_lgn_, T, false, cs);
+        k::inkling2_loop_blend(cur, msg, i_lfg_, i_lgn_, out, N, T, cs);
+    };
+    float* conv_k = vis.conv;
     float* conv_v = conv_k + KVW * (KT - 1);
     float* conv_a = conv_v + KVW * (KT - 1);
     float* conv_f = conv_a + N * (KT - 1);
-    // b70-local: the histories after rows 0 .. ns - 1 (speculative decoding), at the same offsets in each snapshot row
-    const int ns = b.conv_snap != nullptr ? std::min(T - 1, n_snap_) : 0;
+    const int ns = vis.conv_snap != nullptr ? std::min(T - 1, n_snap_) : 0;
     const int64_t sst = i_conv_floats_;
-    float* snap_k = ns > 0 ? b.conv_snap : nullptr;
-    float* snap_v = ns > 0 ? b.conv_snap + (conv_v - b.conv) : nullptr;
-    float* snap_a = ns > 0 ? b.conv_snap + (conv_a - b.conv) : nullptr;
-    float* snap_f = ns > 0 ? b.conv_snap + (conv_f - b.conv) : nullptr;
+    float* snap_k = ns > 0 ? vis.conv_snap : nullptr;
+    float* snap_v = ns > 0 ? vis.conv_snap + (conv_v - vis.conv) : nullptr;
+    float* snap_a = ns > 0 ? vis.conv_snap + (conv_a - vis.conv) : nullptr;
+    float* snap_f = ns > 0 ? vis.conv_snap + (conv_f - vis.conv) : nullptr;
 
     // ---- the attention inputs: the residual mixes of the blocks before this layer and the running row
-    glm5_decode_stamp(this, l, 0, cs);
-    if (const int j = tap_slot(l); j >= 0 && i_taps_ != nullptr)   // b70-local: the layer's input, a drafter tap
-        k::copy_from_mapped(i_taps_ + (size_t) j * opt_.max_t * N, x_, (int64_t) T * N, cs);
+    if (v_idx < 96) glm5_decode_stamp(this, v_idx, 0, cs);
+    if ((!b.is_core || vis.pass == (int) s.loop_count - 1))
+        if (const int j = tap_slot(l); j >= 0 && i_taps_ != nullptr)
+            k::copy_from_mapped(i_taps_ + (size_t) j * opt_.max_t * N, x_, (int64_t) T * N, cs);
     const float* in[3] = {x_, x_, x_};
     if (b.n_aq > 0) {
-        const int nb = (int) ((l - 1) / B + 1);
-        k::inkling2_attn_res(i_blocks_, bstride, nb, x_, b.attn_rq, b.n_aq, i_in_, N, T, cs);
+        k::inkling2_attn_res(i_blocks_, bstride, n_blocks, x_, b.attn_rq, b.n_aq, i_in_, N, T, cs);
         for (int j = 0; j < 3; ++j) in[j] = i_in_ + (b.swa ? 0 : j) * (int64_t) T * N;
     }
-    // b70-local: a few tokens' projections that read the same q8_1 rows (g_xq_) in one launch (native_mmvq_multi,
-    // each row's arithmetic native_mmvq's; STRATA_MMVQ_MULTI=0: one by one)
+    if (has_msg) {
+        k::inkling2_attn_res(i_bank_, bstride, (int) i_bank_blocks_, i_bank_out_, b.loop_msg_rq, 4, i_msg_, N, T, cs);
+        for (int c = 0; c < 3; ++c) {
+            float* dst = i_lin_ + c * (int64_t) T * N;
+            loop_gate(in[c], i_msg_ + c * (int64_t) T * N, b.ctrl[c], dst);
+            in[c] = dst;
+        }
+    }
     auto gmulti = [&](std::initializer_list<std::pair<const W*, float*>> ps, const float* x) {
         if (T <= 8 && ps.size() <= 8) {
             const void* ws[8];
             float* ys[8];
-            int no[8], c = 0;
-            const W& w0 = *ps.begin()->first;
-            bool same = true;
+            int no[8], c = 0, qtype = -1, qin = 0;
+            bool ok_q = true;
             for (const auto& [w, y] : ps) {
-                same = same && w->type == w0.type && w->n_in == w0.n_in && w->data != nullptr;
+                if (w->type == kBF16 || w->type == 0) continue;
+                if (qtype < 0) { qtype = w->type; qin = w->n_in; }
+                ok_q = ok_q && w->type == qtype && w->n_in == qin && w->data != nullptr;
                 ws[c] = w->data; ys[c] = y; no[c++] = (int) w->n_out;
             }
-            if (same && k::native_mmvq_multi(w0.type, c, ws, ys, no, g_xq_, (int) w0.n_in, T, cs)) return;
+            if (c == 0 || (ok_q && k::native_mmvq_multi(qtype, c, ws, ys, no, g_xq_, qin, T, cs))) {
+                for (const auto& [w, y] : ps)
+                    if (w->type == kBF16 || w->type == 0) gproj(*w, x, y, T, false, cs);
+                return;
+            }
         }
         for (const auto& [w, y] : ps) gproj(*w, x, y, T, true, cs);
     };
@@ -629,7 +692,7 @@ bool PlainModel::record_iblock(const IBlock& b, int64_t l, int T, uint32_t& ring
         tp_others(i_q_, H * D, tqs, 0);
         tp_others(i_gate_, H * D, tqs, (int64_t) T * tqs);
     };
-    if (b.swa) {
+    if (b.swa && !has_msg) {
         k::native_qsa_rms_norm_weighted_q8_1(in[0], b.attn_norm, hn_, g_xq_, (int) N, T, eps, cs);
         if (tp_) {
             tp_pub(hn_);
@@ -638,40 +701,41 @@ bool PlainModel::record_iblock(const IBlock& b, int64_t l, int T, uint32_t& ring
         } else
         gmulti({{&b.k, i_kr_}, {&b.v, i_vr_}, {&b.q, i_q_}, {&b.rel, i_r_}, {&b.sink, i_sink_}, {&b.gate, i_gate_}}, hn_);
     } else {
-        // k and v (and their dynamic taps) from their own norms first, then q's (its q8_1 stays in g_xq_); TP: q's norm
-        // first and published, its q8_1 made again after k's and v's
+        const float* qn = b.swa ? b.attn_norm : b.q_norm;
+        const float* kn = b.swa ? b.attn_norm : b.k_norm;
+        const float* vn = b.swa ? b.attn_norm : b.v_norm;
         if (tp_) {
-            k::native_qsa_rms_norm_weighted_q8_1(in[0], b.q_norm, hn_, g_xq_, (int) N, T, eps, cs);
+            k::native_qsa_rms_norm_weighted_q8_1(in[0], qn, hn_, g_xq_, (int) N, T, eps, cs);
             tp_pub(hn_);
         }
-        k::native_qsa_rms_norm_weighted_q8_1(in[1], b.k_norm, i_hk_, g_xq_, (int) N, T, eps, cs);
-        gmulti({{&b.k, i_kr_}, {&b.kproj, i_kp_}}, i_hk_);
-        k::native_qsa_rms_norm_weighted_q8_1(in[2], b.v_norm, i_hv_, g_xq_, (int) N, T, eps, cs);
-        gmulti({{&b.v, i_vr_}, {&b.vproj, i_vp_}}, i_hv_);
+        k::native_qsa_rms_norm_weighted_q8_1(in[1], kn, i_hk_, g_xq_, (int) N, T, eps, cs);
+        if (b.swa) gproj(b.k, i_hk_, i_kr_, T, true, cs);
+        else gmulti({{&b.k, i_kr_}, {&b.kproj, i_kp_}}, i_hk_);
+        k::native_qsa_rms_norm_weighted_q8_1(in[2], vn, i_hv_, g_xq_, (int) N, T, eps, cs);
+        if (b.swa) gproj(b.v, i_hv_, i_vr_, T, true, cs);
+        else gmulti({{&b.v, i_vr_}, {&b.vproj, i_vp_}}, i_hv_);
         if (tp_) {
-            const size_t qrow = k::native_q8_1_bytes((int) N, 1);   // the q8_1 of q's rows again, 8 rows a launch
+            const size_t qrow = k::native_q8_1_bytes((int) N, 1);
             for (int t0 = 0; t0 < T; t0 += 8)
                 k::native_quantize_q8_1(hn_ + (size_t) t0 * N, (uint8_t*) g_xq_ + (size_t) t0 * qrow, (int) N,
                                         std::min(8, T - t0), cs);
             gmulti({{&b.rel, i_r_}, {&b.sink, i_sink_}}, hn_);
             tp_qg(hn_, true);
         } else {
-            k::native_qsa_rms_norm_weighted_q8_1(in[0], b.q_norm, hn_, g_xq_, (int) N, T, eps, cs);
-        gmulti({{&b.q, i_q_}, {&b.rel, i_r_}, {&b.sink, i_sink_}, {&b.gate, i_gate_}}, hn_);
+            k::native_qsa_rms_norm_weighted_q8_1(in[0], qn, hn_, g_xq_, (int) N, T, eps, cs);
+            gmulti({{&b.q, i_q_}, {&b.rel, i_r_}, {&b.sink, i_sink_}, {&b.gate, i_gate_}}, hn_);
         }
     }
-    glm5_decode_stamp(this, l, 1, cs);
+    if (v_idx < 96) glm5_decode_stamp(this, v_idx, 1, cs);
 
     // ---- k and v through their convolutions, the clips, the cache, the attention
     const float sk = 1.0f / std::sqrt((float) ((b.swa ? 1 : 2) * KT + 1));
     const float alpha = b.swa ? 0.0f : (float) s.log_scale_alpha, fl = (float) s.log_scale_floor;
-    // b70-local: a few tokens' inputs in one launch (STRATA_INK_PREP_FUSED=0: the kernels one by one), the gate in the
-    // attention's last kernel
     static const bool prep_fused = [] { const char* v = std::getenv("STRATA_INK_PREP_FUSED"); return v == nullptr || v[0] != '0'; }();
     if (prep_fused && T <= 8 && D == 128) {
         k::inkling2_attn_prep(i_kr_, i_vr_, conv_k, conv_v, b.k_conv, b.v_conv, b.swa ? nullptr : i_kp_,
                               b.swa ? nullptr : i_vp_, (int) KT, sk, i_q_, i_r_, b.q_clip, b.rel_clip, (float) s.qk_clip,
-                              (float) s.rel_clip, alpha, fl, eps, step_, b.kc, b.vc, (int) H, (int) NKV, (int) D, (int) R,
+                              (float) s.rel_clip, alpha, fl, eps, step_, vis.kc, vis.vc, (int) H, (int) NKV, (int) D, (int) R,
                               T, snap_k, snap_v, sst, ns, cs);
     } else {
         k::inkling2_conv(i_kr_, conv_k, b.k_conv, b.swa ? nullptr : i_kp_, (int) NKV, i_k_, KVW, (int) KT, sk, T, cs, snap_k, sst, ns);
@@ -680,11 +744,11 @@ bool PlainModel::record_iblock(const IBlock& b, int64_t l, int T, uint32_t& ring
         k::inkling2_head_clip(i_k_, nullptr, (float) s.qk_clip, 0.0f, fl, step_, (int) NKV, (int) D, T, cs);
         k::inkling2_head_rms(i_v_, eps, (int) NKV, (int) D, T, cs);
         k::inkling2_head_clip(i_r_, b.rel_clip, (float) s.rel_clip, alpha, fl, step_, (int) H, (int) R, T, cs);
-        k::inkling2_kv_store(i_k_, i_v_, step_, b.kc, b.vc, KVW, T, cs);
+        k::inkling2_kv_store(i_k_, i_v_, step_, vis.kc, vis.vc, KVW, T, cs);
     }
-    k::inkling2_attention_gated(i_q_, i_r_, i_sink_, b.kc, b.vc, b.rel_table, step_, (int) H, (int) NKV, (int) D, (int) R,
+    k::inkling2_attention_gated(i_q_, i_r_, i_sink_, vis.kc, vis.vc, b.rel_table, step_, (int) H, (int) NKV, (int) D, (int) R,
                                 (int) b.extent, b.swa ? (int) s.n_swa : 0, i_att_, i_gate_, T, cs);
-    glm5_decode_stamp(this, l, 2, cs);
+    if (v_idx < 96) glm5_decode_stamp(this, v_idx, 2, cs);
     if (tp_) {   // b70-local TP: o's rows, this GPU's and the others'
         glm5_decode_stamp(this, l, 14, cs);
         k::doorbell_publish(i_att_, ids_, w_, (int64_t) T * H * D, 0, epd ? epr_.tx : m_tx_, nullptr, nullptr,
@@ -727,16 +791,18 @@ bool PlainModel::record_iblock(const IBlock& b, int64_t l, int T, uint32_t& ring
     const float s1 = 1.0f / std::sqrt((float) (KT + 1));
     k::inkling2_conv(i_o_, conv_a, b.attn_post_conv, nullptr, 0, mix_, N, (int) KT, s1, T, cs, snap_a, sst, ns);
     if (l % B == 0) {   // a block starts: the layer's input is kept, the attention's output is the running row
-        k::copy_from_mapped(i_blocks_ + (l / B) * bstride, x_, (int64_t) T * N, cs);
+        k::copy_from_mapped(i_blocks_ + (int64_t) n_blocks * bstride, x_, (int64_t) T * N, cs);
+        ++n_blocks;
         k::copy_from_mapped(x_, mix_, (int64_t) T * N, cs);
     } else {
         k::add_inplace(x_, mix_, (int64_t) T * N, cs);
     }
 
-    glm5_decode_stamp(this, l, 3, cs);
-    // ---- the MoE: its residual mix, the norm, the router, the experts, the convolution
-    k::inkling2_attn_res(i_blocks_, bstride, (int) (l / B + 1), x_, b.ffn_rq, 1, i_in_, N, T, cs);
-    glm5_decode_stamp(this, l, 6, cs);   // b70-local profile: the MoE input's residual mix done
+    if (v_idx < 96) glm5_decode_stamp(this, v_idx, 3, cs);
+    // ---- the MoE: its residual mix (+ cross-pass controller on core pass p > 0), the norm, the router, the experts, the convolution
+    k::inkling2_attn_res(i_blocks_, bstride, n_blocks, x_, b.ffn_rq, 1, i_in_, N, T, cs);
+    if (has_msg) loop_gate(i_in_, i_msg_ + 3 * (int64_t) T * N, b.ctrl[3], i_in_);
+    if (v_idx < 96) glm5_decode_stamp(this, v_idx, 6, cs);
     k::native_qsa_rms_norm_weighted_q8_1(i_in_, b.ffn_norm, hn_, g_xq_, (int) N, T, eps, cs);
     for (int t0 = 0; t0 < T; t0 += 8) {
         if (b.router16 != nullptr)
@@ -814,7 +880,8 @@ bool PlainModel::record_assist(const PlainModel& own, int T, strata::gpu::Graph*
     const int j = ep_stage_ < own.ep_stage_ ? ep_stage_ : ep_stage_ - 1;
     uint32_t* const myflag = epd ? R.flag + (size_t) j * kEpFlagStride : nullptr;
     uint32_t tc = 0;
-    for (int64_t l = own.lb_; l < own.le_; ++l) {
+    for (const IVisit& vis : own.ivisits_) {
+        const int64_t l = vis.l;
         if (!s.layer_routes(l)) continue;
         ++r;
         if (tp_ && epd) {
@@ -910,22 +977,64 @@ bool PlainModel::record_window_inkling2(int T, strata::gpu::Stream cs, std::stri
     uint32_t ring = 0;
     tp_ring_ = 0;
     ep_hc_ = 0;
-    for (int64_t l = lb_; l < le_; ++l)
-        if (!record_iblock(iblocks_[(size_t) l], l, T, ring, segs_[(size_t) T], cs, err)) return false;
+    int n_blocks = (int) (lb_ / s.attn_res_block);
+    const bool stage_has_loop = s.is_loop() && lb_ <= s.loop_start && s.loop_end <= le_;
+    if (!stage_has_loop) {
+        for (size_t vi = 0; vi < ivisits_.size(); ++vi)
+            if (!record_iblock(iblocks_[(size_t) ivisits_[vi].l], ivisits_[vi], (int) vi, n_blocks, T, ring,
+                               segs_[(size_t) T], cs, err))
+                return false;
+    } else {
+        size_t vi = 0;
+        while (vi < ivisits_.size() && ivisits_[vi].l < s.loop_start) {
+            if (!record_iblock(iblocks_[(size_t) ivisits_[vi].l], ivisits_[vi], (int) vi, n_blocks, T, ring,
+                               segs_[(size_t) T], cs, err))
+                return false;
+            ++vi;
+        }
+        const int n0 = n_blocks;
+        k::copy_from_mapped(i_h0_, x_, (int64_t) T * N, cs);
+        for (int p = 0; p < (int) s.loop_count; ++p) {
+            if (p > 0) {
+                for (int64_t j = 0; j < i_bank_blocks_; ++j)
+                    k::copy_from_mapped(i_bank_ + j * bstride, i_blocks_ + ((int64_t) n0 + 1 + j) * bstride,
+                                        (int64_t) T * N, cs);
+                k::copy_from_mapped(i_bank_out_, x_, (int64_t) T * N, cs);
+                k::copy_from_mapped(x_, i_h0_, (int64_t) T * N, cs);
+                n_blocks = n0;
+            }
+            for (int64_t l = s.loop_start; l < s.loop_end; ++l, ++vi) {
+                if (!record_iblock(iblocks_[(size_t) l], ivisits_[vi], (int) vi, n_blocks, T, ring,
+                                   segs_[(size_t) T], cs, err))
+                    return false;
+            }
+        }
+        while (vi < ivisits_.size()) {
+            if (!record_iblock(iblocks_[(size_t) ivisits_[vi].l], ivisits_[vi], (int) vi, n_blocks, T, ring,
+                               segs_[(size_t) T], cs, err))
+                return false;
+            ++vi;
+        }
+    }
     if (!last()) {
         k::copy_from_mapped(m_hand_, x_, (int64_t) T * N, cs);
         for (int64_t j = 0; j < i_nblocks_; ++j)
             k::copy_from_mapped(m_hand_ + (1 + j) * (int64_t) T * N, i_blocks_ + j * bstride, (int64_t) T * N, cs);
         return true;
     }
-    k::inkling2_attn_res(i_blocks_, bstride, (int) i_nblocks_, x_, i_out_rq_, 1, i_in_, N, T, cs);
+    k::inkling2_attn_res(i_blocks_, bstride, n_blocks, x_, i_out_rq_, 1, i_in_, N, T, cs);
     k::native_qsa_rms_norm_weighted(i_in_, out_norm_, hn_, (int) N, T, eps, cs);
     if (const int j = tap_slot(s.n_layer); j >= 0 && i_taps_ != nullptr)   // b70-local: the final rows, a drafter tap
         k::copy_from_mapped(i_taps_ + (size_t) j * opt_.max_t * N, hn_, (int64_t) T * N, cs);
     if (T > 8) {   // b70-local: a prompt window: its last row's logits only, in that row's place (forward picks that row)
         float* lr = logits_;   // row 0 (the buffer holds 8 rows); forward samples it into the last token's place
-        k::native_quantize_q8_1(hn_ + (size_t) (T - 1) * N, xq_, head_.n_in, 1, cs);
-        k::native_mmvq(head_.type, head_.data, xq_, lr, head_.n_in, head_.n_out, 1, cs);
+        if (head_.type == kBF16) {
+            k::bf16_gemv_fp32_mmvf_multi(hn_ + (size_t) (T - 1) * N, head_.n_in, static_cast<const uint16_t*>(head_.data),
+                                         lr, head_.n_out, head_.n_in, head_.n_out, 1, cs);
+        } else {
+            k::native_quantize_q8_1(hn_ + (size_t) (T - 1) * N, xq_, head_.n_in, 1, cs);
+            k::native_mmvq(head_.type, head_.data, xq_, lr, head_.n_in, head_.n_out, 1, cs);
+        }
         k::inkling2_softcap(lr, 1, n_vocab_, n_vocab_, (float) s.final_softcap, cs);
         return true;
     }

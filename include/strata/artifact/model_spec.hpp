@@ -95,6 +95,8 @@ struct ModelSpec {
     double situ_gate = 0, situ_up = 0;    ///< the experts' softcaps: c tanh(x / c) on gate and up, x sigmoid(gate)
     double final_softcap = 0;             ///< the logits' softcap
     int64_t n_vocab_padded = 0, n_vocab_unpadded = 0;
+    int64_t loop_count = 1, loop_start = 0, loop_end = 0, loop_gate_rank = 64;
+    bool is_loop() const { return loop_count > 1 && loop_end > loop_start; }
 
     /// True when trunk layer `l` routes experts (the MTP layers are not counted here).
     bool layer_routes(int64_t l) const { return n_expert > 0 && l >= n_dense_lead && l < n_layer; }
@@ -151,8 +153,8 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "qwen35moe") s.arch = ModelArch::Qwen35Moe;
     else if (A == "qwen3moe") s.arch = ModelArch::Qwen3Moe;
     else if (A == "glm5-next" || A == "glm5next") s.arch = ModelArch::Glm5Next;
-    else if (A == "inkling2") s.arch = ModelArch::Inkling2;
-    else { err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen3moe, glm5-next, inkling2)"; return false; }
+    else if (A == "inkling2" || A == "inkling2_loop") s.arch = ModelArch::Inkling2;
+    else { err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen3moe, glm5-next, inkling2, inkling2_loop)"; return false; }
 
     // the keys every architecture here needs
     const char* required[] = {"block_count", "embedding_length", "attention.head_count", "expert_count",
@@ -323,6 +325,17 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
             err = A + ": the sliding-window pattern, convolutions, attention residuals, relative bias, clips, softcaps "
                       "or vocabulary sizes are missing or out of range";
             return false;
+        }
+        s.loop_count = spec_int(g, A, "loop.count", 1);
+        if (s.loop_count > 1) {
+            s.loop_start = spec_int(g, A, "loop.start");
+            s.loop_end = spec_int(g, A, "loop.end");
+            s.loop_gate_rank = spec_int(g, A, "loop.gate_rank", 64);
+            if (s.loop_start < 0 || s.loop_end <= s.loop_start || s.loop_end > s.n_layer ||
+                s.loop_start % s.attn_res_block != 0 || s.loop_end % s.attn_res_block != 0 || s.loop_gate_rank <= 0) {
+                err = A + ": loop.{start,end,count,gate_rank} are missing or out of range";
+                return false;
+            }
         }
     }
     return true;

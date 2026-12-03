@@ -1224,18 +1224,27 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         const int32_t ff32 = (int32_t) ff;
         std::memcpy(dst, &ff32, 4);
         uint64_t at = 256;
-        if (tq) {   // b70-local trellis blobs (tq_kernels.cpp): the codes re-packed band by band, gains, the signs' bits
+        if (tq) {   // b70-local trellis blobs (tq_kernels.cpp): the codes re-packed band by band, gains, signs, optional .tq_col
             namespace sk = strata::kernels;
+            const int32_t tb_gu = !lay.e_tb_gu.empty() && lay.e_tb_gu[e] != 0 ? (int32_t) lay.e_tb_gu[e] : (int32_t) sk::kTqTileBytes;
+            const int32_t tb_dn = !lay.e_tb_dn.empty() && lay.e_tb_dn[e] != 0 ? (int32_t) lay.e_tb_dn[e] : (int32_t) sk::kTqTileBytes;
+            const uint64_t csrc_gu = !lay.e_csrc.empty() ? lay.e_csrc[2 * e + 0] : ~0ull;
+            const uint64_t csrc_dn = !lay.e_csrc.empty() ? lay.e_csrc[2 * e + 1] : ~0ull;
+            const int32_t has_col = (csrc_gu != ~0ull || csrc_dn != ~0ull) ? 1 : 0;
             std::memcpy(dst + 4, &sk::kTqMagic, 4);
-            const uint64_t T = (uint64_t) sk::kTqTileBytes, per = (uint64_t) ff / 16 * (N / 16) * T;
+            std::memcpy(dst + 8, &tb_gu, 4);
+            std::memcpy(dst + 12, &tb_dn, 4);
+            std::memcpy(dst + 16, &has_col, 4);
+            const uint64_t tbs[3] = {(uint64_t) tb_gu, (uint64_t) tb_gu, (uint64_t) tb_dn};
             std::vector<uint8_t> band;
             for (int r = 0; r < 3; ++r) {
+                const uint64_t Tr = tbs[r], per = (uint64_t) ff / 16 * (N / 16) * Tr;
                 if (!rd(dst + at, lay.e_src[3 * e + (size_t) r], per)) return false;
                 const uint64_t nc = r < 2 ? N / 16 : (uint64_t) ff / 16, nb = r < 2 ? (uint64_t) ff / 16 : N / 16;
-                band.resize((size_t) (nc * T));
+                band.resize((size_t) (nc * Tr));
                 for (uint64_t b = 0; b < nb; ++b) {
-                    std::memcpy(band.data(), dst + at + b * nc * T, (size_t) (nc * T));
-                    sk::tq_repack_band(band.data(), dst + at + b * nc * T, (int64_t) nc);
+                    std::memcpy(band.data(), dst + at + b * nc * Tr, (size_t) (nc * Tr));
+                    sk::tq_repack_band(band.data(), dst + at + b * nc * Tr, (int64_t) nc, (int64_t) Tr);
                 }
                 at += per;
             }
@@ -1245,7 +1254,20 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
             const std::vector<uint8_t>* sh = lay.tq_sign_bits(ff);
             if (sx == nullptr || sh == nullptr) return false;
             std::memcpy(dst + at, sx->data(), sx->size());
-            std::memcpy(dst + at + sx->size(), sh->data(), sh->size());
+            at += sx->size();
+            std::memcpy(dst + at, sh->data(), sh->size());
+            at += sh->size();
+            if (has_col) {
+                auto fill_one_f16 = [](uint8_t* p, uint64_t cnt) {
+                    const uint16_t one = 0x3C00u;
+                    for (uint64_t i = 0; i < cnt; ++i) std::memcpy(p + 2 * i, &one, 2);
+                };
+                if (csrc_gu != ~0ull) { if (!rd(dst + at, csrc_gu, 2 * N)) return false; }
+                else fill_one_f16(dst + at, N);
+                at += 2 * N;
+                if (csrc_dn != ~0ull) { if (!rd(dst + at, csrc_dn, 2 * (uint64_t) ff)) return false; }
+                else fill_one_f16(dst + at, (uint64_t) ff);
+            }
             return true;
         }
         for (int r = 0; r < 3; ++r) { if (!rd(dst + at, lay.e_src[3 * e + (size_t) r], len[r])) return false; at += len[r]; }
@@ -3724,9 +3746,12 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                     if (!L.mixed) {
                         L.mixed = true;
                         L.e_ff.assign(NLE, 0);
+                        L.e_tb_gu.assign(NLE, 0);
+                        L.e_tb_dn.assign(NLE, 0);
                         L.e_bytes.assign(NLE, 0);
                         L.e_src.assign(3 * NLE, 0);
                         L.e_gsrc.assign(3 * NLE, 0);
+                        L.e_csrc.assign(2 * NLE, ~0ull);
                         L.book_src.assign((size_t) n_layers, 0);
                         L.n_kept.assign((size_t) n_layers, 0);
                     }
@@ -3748,7 +3773,6 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                         if (err.empty()) err = "experts from the GGUF: trellis experts need n_embd a multiple of 64";
                         return false;
                     }
-                    const uint64_t T = (uint64_t) strata::kernels::kTqTileBytes;
                     int64_t idx = 0, ffmax = 0;
                     uint64_t bmax = 0, lay_bytes = 0;
                     for (int g = 0; g < 16; ++g) {
@@ -3761,32 +3785,62 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                             tg[r] = model.find(bb + ".ffn_" + roles[r] + "_exps" + sfx + ".tq_gain", &shg[r]);
                         }
                         if (tt[0] == nullptr) break;
+                        size_t shc_gu = 0, shc_dn = 0;
+                        const strata::TensorInfo* tc_gu = model.find(bb + ".ffn_gate_up_exps" + sfx + ".tq_col", &shc_gu);
+                        const strata::TensorInfo* tc_dn = model.find(bb + ".ffn_down_exps" + sfx + ".tq_col", &shc_dn);
                         const uint64_t k = tt[0]->shape.size() == 3 ? tt[0]->shape[1] * 16 : 0, Eg = tt[0]->shape.size() == 3 ? tt[0]->shape[2] : 0;
                         const uint64_t rows[3] = {k, k, (uint64_t) n_embd}, cols[3] = {(uint64_t) n_embd, (uint64_t) n_embd, k};
+                        uint64_t tb_r[3] = {};
                         for (int r = 0; r < 3; ++r) {
-                            if (tt[r] == nullptr || tt[r]->type != 24 || tt[r]->shape.size() != 3 || tt[r]->shape[0] != cols[r] / 16 * T ||
+                            const uint64_t nc = cols[r] / 16;
+                            tb_r[r] = (tt[r] != nullptr && nc > 0 && tt[r]->shape[0] % nc == 0) ? (tt[r]->shape[0] / nc) : 0;
+                            const bool tb_ok = (tb_r[r] == (uint64_t) strata::kernels::kTq1TileBytes ||
+                                                tb_r[r] == (uint64_t) strata::kernels::kTqTileBytes);
+                            if (tt[r] == nullptr || tt[r]->type != 24 || tt[r]->shape.size() != 3 || !tb_ok ||
                                 tt[r]->shape[1] != rows[r] / 16 || tt[r]->shape[2] != Eg || !model.in_bounds(*tt[r], sh[r]) ||
                                 tg[r] == nullptr || tg[r]->type != 1 || tg[r]->shape.size() != 2 || tg[r]->shape[0] != rows[r] ||
                                 tg[r]->shape[1] != Eg || !model.in_bounds(*tg[r], shg[r]) || k % 64 != 0 || k == 0) {
                                 err = "experts from the GGUF: " + bb + " group " + std::to_string(g) + "'s " + roles[r] +
-                                      " tensors are not trellis I8 [" + std::to_string(cols[r] / 16 * T) + ", " + std::to_string(rows[r] / 16) +
+                                      " tensors are not trellis I8 [cols/16 * {34|66}, " + std::to_string(rows[r] / 16) +
                                       ", E] with F16 gains (widths multiples of 64)";
                                 return false;
                             }
                         }
+                        if (tb_r[0] != tb_r[1]) {
+                            err = "experts from the GGUF: " + bb + " group " + std::to_string(g) + "'s gate and up tile sizes differ";
+                            return false;
+                        }
+                        if ((tc_gu != nullptr && (tc_gu->type != 1 || tc_gu->shape.size() != 2 || tc_gu->shape[0] != (uint64_t) n_embd ||
+                                                  tc_gu->shape[1] != Eg || !model.in_bounds(*tc_gu, shc_gu))) ||
+                            (tc_dn != nullptr && (tc_dn->type != 1 || tc_dn->shape.size() != 2 || tc_dn->shape[0] != k ||
+                                                  tc_dn->shape[1] != Eg || !model.in_bounds(*tc_dn, shc_dn)))) {
+                            err = "experts from the GGUF: " + bb + " group " + std::to_string(g) + "'s .tq_col tensors have bad shape/type";
+                            return false;
+                        }
                         if (!signs((int64_t) k)) return false;
                         if (idx + (int64_t) Eg > n_expert) { err = "experts from the GGUF: " + bb + " has more experts than " + std::to_string(n_expert); return false; }
-                        const uint64_t per = k / 16 * ((uint64_t) n_embd / 16) * T;   // codes a role a expert (the same for all three)
-                        const uint64_t blob = strata::kernels::tq_blob_bytes(n_embd, (int64_t) k);
+                        const bool has_col = (tc_gu != nullptr || tc_dn != nullptr);
+                        const uint64_t per_r[3] = {
+                            k / 16 * ((uint64_t) n_embd / 16) * tb_r[0],
+                            k / 16 * ((uint64_t) n_embd / 16) * tb_r[1],
+                            k / 16 * ((uint64_t) n_embd / 16) * tb_r[2],
+                        };
+                        const uint64_t blob = strata::kernels::tq_blob_bytes(n_embd, (int64_t) k, (int64_t) tb_r[0], (int64_t) tb_r[2], has_col);
                         for (uint64_t i = 0; i < Eg; ++i) {
                             const size_t e = (size_t) (l * n_expert + idx + (int64_t) i);
                             L.e_ff[e] = (int32_t) k;
+                            L.e_tb_gu[e] = (uint8_t) tb_r[0];
+                            L.e_tb_dn[e] = (uint8_t) tb_r[2];
                             L.e_bytes[e] = blob;
                             for (int r = 0; r < 3; ++r) {
-                                L.e_src[3 * e + (size_t) r] = L.mixed_src(sh[r], model.shard(sh[r]).data_start() + tt[r]->offset + i * per);
+                                L.e_src[3 * e + (size_t) r] = L.mixed_src(sh[r], model.shard(sh[r]).data_start() + tt[r]->offset + i * per_r[r]);
                                 L.e_gsrc[3 * e + (size_t) r] =
                                     L.mixed_src(shg[r], model.shard(shg[r]).data_start() + tg[r]->offset + i * 2 * rows[r]);
                             }
+                            if (tc_gu != nullptr)
+                                L.e_csrc[2 * e + 0] = L.mixed_src(shc_gu, model.shard(shc_gu).data_start() + tc_gu->offset + i * 2 * (uint64_t) n_embd);
+                            if (tc_dn != nullptr)
+                                L.e_csrc[2 * e + 1] = L.mixed_src(shc_dn, model.shard(shc_dn).data_start() + tc_dn->offset + i * 2 * k);
                         }
                         idx += (int64_t) Eg;
                         ffmax = std::max<int64_t>(ffmax, (int64_t) k);
@@ -3833,9 +3887,12 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                     if (!L.mixed) {
                         L.mixed = true;
                         L.e_ff.assign(NLE, 0);
+                        L.e_tb_gu.assign(NLE, 0);
+                        L.e_tb_dn.assign(NLE, 0);
                         L.e_bytes.assign(NLE, 0);
                         L.e_src.assign(3 * NLE, 0);
                         L.e_gsrc.assign(3 * NLE, 0);
+                        L.e_csrc.assign(2 * NLE, ~0ull);
                         L.book_src.assign((size_t) n_layers, 0);
                         L.n_kept.assign((size_t) n_layers, 0);
                     }
