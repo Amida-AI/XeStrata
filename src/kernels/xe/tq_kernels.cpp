@@ -187,6 +187,40 @@ sycl::event gemv(sycl::queue& q, size_t cg, const unsigned long long* grp_ptr, c
                                 }
                                 s = (U >> 16) & 0x3FFFu;
                             }
+                        } else if (tb == kTq15TileBytes) {
+                            const uint32_t* B = (const uint32_t*) (bandp + (size_t) c0 * kTq15TileBytes);
+                            uint32_t d[12];
+                            const uint32_t* p = B + lane;
+#pragma unroll
+                            for (int i = 0; i < 12; ++i) { d[i] = *p; p += nt; }
+                            const uint32_t d12 = ((const uint16_t*) (p - lane))[lane];
+                            auto tw = [&](int k) -> uint32_t { return k < 24 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d12; };
+                            uint32_t s = tw(0) & 0x3FFFu;
+                            {
+                                const float w = (float) tq_bsum(s * 34038481u + 76625530u);
+#pragma unroll
+                                for (int j = 0; j < EP; ++j) acc[j][0] += w * xv[j][0];
+                            }
+#pragma unroll
+                            for (int wd = 0; wd < 32; ++wd) {
+                                const int g = wd >> 2, m = wd & 3;
+                                const uint32_t w0 = tw(1 + 3 * g), w1 = tw(2 + 3 * g), w2 = tw(3 + 3 * g);
+                                const uint32_t c12 = m == 0 ? (w0 & 0xFFFu)
+                                                   : m == 1 ? ((w0 >> 12) | ((w1 & 0xFFu) << 4))
+                                                   : m == 2 ? ((w1 >> 8) | ((w2 & 0xFu) << 8))
+                                                            : (w2 >> 4);
+                                const uint32_t U = s | (c12 << 14);
+#pragma unroll
+                                for (int u = 1; u <= 8; ++u) {
+                                    const int t = wd * 8 + u;
+                                    if (t > 255) break;
+                                    const uint32_t z = tq_bits(U, (3 * u) >> 1, 14);
+                                    const float w = (float) tq_bsum(z * 34038481u + 76625530u);
+#pragma unroll
+                                    for (int j = 0; j < EP; ++j) acc[j][t >> 4] += w * xv[j][t & 15];
+                                }
+                                s = (U >> 12) & 0x3FFFu;
+                            }
                         } else {
                             // the pointer steps by nt from the last read (AGENTS.md: IGC 2.27-2.30's GEP simplification misreads
                             // constant multiples of a runtime stride)

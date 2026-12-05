@@ -48,10 +48,11 @@ inline uint32_t tq_bits(uint32_t v, uint32_t off, uint32_t n) {
 }
 
 inline constexpr int64_t kTqTileBytes = 66;            ///< a k=2 16x16 tile: 2 bytes of start state, 255 2-bit symbols
+inline constexpr int64_t kTq15TileBytes = 50;          ///< a k=1.5 16x16 tile: 2 bytes of start state, 48 bytes (128x1b + 127x2b) symbols
 inline constexpr int64_t kTq1TileBytes = 34;           ///< a k=1 16x16 tile: 2 bytes of start state, 255 1-bit symbols
 inline constexpr int32_t kTqMagic = 0x32515454;        ///< "TTQ2", the blob header's second int32
 /// The blob's bytes for an expert of width ff (multiple of 64) and model width N (multiple of 64), 256-aligned.
-/// Header [0..256): int32 ff, int32 kTqMagic, int32 tb_gu (34 or 66; 0 => 66), int32 tb_dn (34 or 66; 0 => 66), int32 has_col.
+/// Header [0..256): int32 ff, int32 kTqMagic, int32 tb_gu (34, 50, or 66; 0 => 66), int32 tb_dn (34, 50, or 66; 0 => 66), int32 has_col.
 inline uint64_t tq_blob_bytes(int64_t N, int64_t ff, int64_t tb_gu = kTqTileBytes, int64_t tb_dn = kTqTileBytes,
                               bool has_col = false) {
     const uint64_t tiles = (uint64_t) (ff / 16) * (uint64_t) (N / 16);

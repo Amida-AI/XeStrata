@@ -220,6 +220,34 @@ struct TqXmx {
                                 }
                                 s = (U >> 16) & 0x3FFFu;
                             }
+                        } else if (tb == kTq15TileBytes) {
+                            const uint32_t* p = (const uint32_t*) (bandp + (size_t) c0 * kTq15TileBytes) + lane;
+                            uint32_t d[12];
+#pragma unroll
+                            for (int i = 0; i < 12; ++i) { d[i] = *p; p += nt; }
+                            const uint32_t d12 = ((const uint16_t*) (p - lane))[lane];
+                            auto tw = [&](int k) -> uint32_t { return k < 24 ? ((d[k >> 1] >> (16 * (k & 1))) & 0xFFFFu) : d12; };
+                            uint32_t s = tw(0) & 0x3FFFu;
+                            int32_t row[16];
+                            row[0] = val(s);
+#pragma unroll
+                            for (int wd = 0; wd < 32; ++wd) {
+                                const int g = wd >> 2, m = wd & 3;
+                                const uint32_t w0 = tw(1 + 3 * g), w1 = tw(2 + 3 * g), w2 = tw(3 + 3 * g);
+                                const uint32_t c12 = m == 0 ? (w0 & 0xFFFu)
+                                                   : m == 1 ? ((w0 >> 12) | ((w1 & 0xFFu) << 4))
+                                                   : m == 2 ? ((w1 >> 8) | ((w2 & 0xFu) << 8))
+                                                            : (w2 >> 4);
+                                const uint32_t U = s | (c12 << 14);
+#pragma unroll
+                                for (int u = 1; u <= 8; ++u) {
+                                    const int t = wd * 8 + u;
+                                    if (t > 255) break;
+                                    row[t & 15] = val(tq_bits(U, (3 * u) >> 1, 14));
+                                    if ((t & 15) == 15) put(row, t >> 4);
+                                }
+                                s = (U >> 12) & 0x3FFFu;
+                            }
                         } else {
                             const uint32_t* p = (const uint32_t*) (bandp + (size_t) c0 * kTqTileBytes) + lane;
                             uint32_t d[16];

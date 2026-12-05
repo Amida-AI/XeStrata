@@ -3795,13 +3795,14 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                             const uint64_t nc = cols[r] / 16;
                             tb_r[r] = (tt[r] != nullptr && nc > 0 && tt[r]->shape[0] % nc == 0) ? (tt[r]->shape[0] / nc) : 0;
                             const bool tb_ok = (tb_r[r] == (uint64_t) strata::kernels::kTq1TileBytes ||
+                                                tb_r[r] == (uint64_t) strata::kernels::kTq15TileBytes ||
                                                 tb_r[r] == (uint64_t) strata::kernels::kTqTileBytes);
                             if (tt[r] == nullptr || tt[r]->type != 24 || tt[r]->shape.size() != 3 || !tb_ok ||
                                 tt[r]->shape[1] != rows[r] / 16 || tt[r]->shape[2] != Eg || !model.in_bounds(*tt[r], sh[r]) ||
                                 tg[r] == nullptr || tg[r]->type != 1 || tg[r]->shape.size() != 2 || tg[r]->shape[0] != rows[r] ||
                                 tg[r]->shape[1] != Eg || !model.in_bounds(*tg[r], shg[r]) || k % 64 != 0 || k == 0) {
                                 err = "experts from the GGUF: " + bb + " group " + std::to_string(g) + "'s " + roles[r] +
-                                      " tensors are not trellis I8 [cols/16 * {34|66}, " + std::to_string(rows[r] / 16) +
+                                      " tensors are not trellis I8 [cols/16 * {34|50|66}, " + std::to_string(rows[r] / 16) +
                                       ", E] with F16 gains (widths multiples of 64)";
                                 return false;
                             }
